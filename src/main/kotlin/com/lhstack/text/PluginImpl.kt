@@ -18,10 +18,8 @@ import com.intellij.ui.JBSplitter
 import com.lhstack.text.component.MultiLanguageTextField
 import com.lhstack.tools.plugins.Helper
 import com.lhstack.tools.plugins.IPlugin
-import io.ktor.utils.io.core.*
 import org.apache.commons.codec.binary.Hex
 import org.apache.commons.lang.StringEscapeUtils
-import org.springframework.expression.EvaluationContext
 import org.springframework.expression.spel.standard.SpelExpressionParser
 import org.springframework.expression.spel.support.StandardEvaluationContext
 import org.springframework.util.DigestUtils
@@ -31,22 +29,21 @@ import java.awt.event.ComponentEvent
 import java.io.InputStreamReader
 import java.nio.charset.StandardCharsets
 import javax.swing.*
-import kotlin.io.use
 import kotlin.streams.toList
-import kotlin.text.toByteArray
 
-class Func{
+class Func {
 
-    companion object{
+    companion object {
         val INSTANCE = Func()
     }
-    fun md5(value:String) = DigestUtils.md5DigestAsHex(value.toByteArray(StandardCharsets.UTF_8))
+
+    fun md5(value: String) = DigestUtils.md5DigestAsHex(value.toByteArray(StandardCharsets.UTF_8))
 
     fun hex(value: String) = Hex.encodeHexString(value.toByteArray(StandardCharsets.UTF_8))
 
-    fun fillSingleQuote(value:String) = "'${value}'"
+    fun fillSingleQuote(value: String) = "'${value}'"
 
-    fun fillQuote(value:String,quote:String) = "${quote}${value}${quote}"
+    fun fillQuote(value: String, quote: String) = "${quote}${value}${quote}"
 }
 
 class PluginImpl : IPlugin {
@@ -79,7 +76,10 @@ class PluginImpl : IPlugin {
                     Disposer.register(disposable, output)
                     val splitterTextField = JTextField("\\n").apply { this.toolTipText = "默认\\n作为分隔符" }
                     val mapTextField =
-                        JTextField("fillSingleQuote(#value)").apply { this.toolTipText = "#value作为默认填充变量,可使用md5(#value)对值进行md5处理,现支持md5(str),hex(str),fillSingleQuote(str)[会在值两侧填充'符号],fillQuote(#value,\"quote\"),符号两侧填充指定字符串(quote)内容函数,表达式为spel,#value为上下文中传递的变量" }
+                        JTextField("fillSingleQuote(#value)").apply {
+                            this.toolTipText =
+                                "#value作为默认填充变量,可使用md5(#value)对值进行md5处理,现支持md5(str),hex(str),fillSingleQuote(str)[会在值两侧填充'符号],fillQuote(#value,\"quote\"),符号两侧填充指定字符串(quote)内容函数,表达式为spel,#value为上下文中传递的变量"
+                        }
                     val joinTextField = JTextField(",").apply { this.toolTipText = ",作为默认连接符号" }
                     splitter.firstComponent = JPanel(BorderLayout()).apply {
                         this.add(JPanel(BorderLayout()).apply {
@@ -119,7 +119,7 @@ class PluginImpl : IPlugin {
                                                     InputStreamReader(stream).use { reader ->
                                                         try {
                                                             val csvData = CsvUtil.getReader().read(reader)
-                                                            if(confirm == Messages.OK){
+                                                            if (confirm == Messages.OK) {
                                                                 input.text =
                                                                     csvData
                                                                         .toList()
@@ -129,7 +129,7 @@ class PluginImpl : IPlugin {
                                                                         .joinToString("\n") { row ->
                                                                             row.rawList.joinToString(" ")
                                                                         }
-                                                            }else {
+                                                            } else {
                                                                 input.text =
                                                                     csvData
                                                                         .joinToString("\n") { row ->
@@ -147,7 +147,7 @@ class PluginImpl : IPlugin {
 
                                             it.name.endsWith(".xlsx") -> {
                                                 it.inputStream.use { stream ->
-                                                    try{
+                                                    try {
                                                         val confirm = Messages.showOkCancelDialog(
                                                             project,
                                                             "是否跳过第一行",
@@ -158,11 +158,12 @@ class PluginImpl : IPlugin {
                                                         )
 
                                                         var text = ExcelUtil.getReader(stream).readAsText(false)
-                                                        if(confirm == Messages.OK){
-                                                            text = text.split("\n").stream().skip(1).toList().joinToString("\n")
+                                                        if (confirm == Messages.OK) {
+                                                            text = text.split("\n").stream().skip(1).toList()
+                                                                .joinToString("\n")
                                                         }
                                                         input.text = text
-                                                    }catch (e:Throwable){
+                                                    } catch (e: Throwable) {
                                                         Helper.getSysLogger(project.locationHash)
                                                             .info(e.message + "\n" + e.stackTrace.joinToString("\n") { err -> err.toString() })
                                                     }
@@ -194,7 +195,7 @@ class PluginImpl : IPlugin {
 //                            this.add(comboBox)
                             this.add(JButton("处理").apply {
                                 this.addActionListener {
-                                    val text = input.text
+                                    var text = input.text
                                     if (text.isNotBlank()) {
                                         try {
                                             val splitStr = StringEscapeUtils.unescapeJava(splitterTextField.text)
