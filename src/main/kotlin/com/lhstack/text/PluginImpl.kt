@@ -28,6 +28,7 @@ import java.awt.event.ComponentAdapter
 import java.awt.event.ComponentEvent
 import java.io.InputStreamReader
 import java.nio.charset.StandardCharsets
+import java.util.*
 import javax.swing.*
 import kotlin.streams.toList
 
@@ -58,17 +59,13 @@ class PluginImpl : IPlugin {
 
     override fun pluginTabIcon(): Icon = Helper.findIcon("pluginTabIcon.svg", PluginImpl::class.java)
 
-    override fun closeProject(project: Project) {
-        DISPOSERS.remove(project.locationHash)?.let {
-            Disposer.dispose(it)
-        }
-    }
-
     override fun createPanel(project: Project): JComponent {
-        return CACHE.computeIfAbsent(project.locationHash) {
+        val id = UUID.randomUUID().toString()
+        return CACHE.computeIfAbsent(id) {
             val disposable = Disposer.newDisposable()
-            DISPOSERS[project.locationHash] = disposable
+            DISPOSERS[id] = disposable
             SimpleToolWindowPanel(false).apply {
+                this.name = id
                 this.setContent(JBSplitter(true).let { splitter ->
                     val input = MultiLanguageTextField(PlainTextFileType.INSTANCE, project, "", true)
                     val output = MultiLanguageTextField(PlainTextFileType.INSTANCE, project, "", true)
@@ -242,9 +239,23 @@ class PluginImpl : IPlugin {
         }
     }
 
+    override fun closePanel(project: Project, pluginPanel: JComponent) {
+        DISPOSERS.remove(pluginPanel.name)?.let {
+            Disposer.dispose(it)
+        }
+    }
+
+    override fun support(jToolsVersion: Int): Boolean {
+        return jToolsVersion >= 107;
+    }
+
+    override fun supportMultiOpens(): Boolean {
+        return true
+    }
+
     override fun pluginName(): String = "文本处理"
 
     override fun pluginDesc(): String = "文本处理"
 
-    override fun pluginVersion(): String = "0.0.3"
+    override fun pluginVersion(): String = "0.0.4"
 }
