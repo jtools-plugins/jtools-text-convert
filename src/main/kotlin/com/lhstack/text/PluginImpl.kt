@@ -694,5 +694,5 @@ class PluginImpl : IPlugin {
 
     override fun pluginDesc(): String = "文本处理"
 
-    override fun pluginVersion(): String = "0.0.3"
+    override fun pluginVersion(): String = "0.0.5"
 }
