@@ -2,6 +2,8 @@ package com.lhstack.text
 
 import cn.hutool.core.text.csv.CsvUtil
 import cn.hutool.poi.excel.ExcelUtil
+import com.fasterxml.jackson.core.type.TypeReference
+import com.fasterxml.jackson.databind.ObjectMapper
 import com.intellij.icons.AllIcons
 import com.intellij.notification.Notification
 import com.intellij.notification.NotificationType
@@ -14,9 +16,11 @@ import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.Messages
 import com.intellij.openapi.ui.SimpleToolWindowPanel
 import com.intellij.openapi.util.Disposer
+import com.intellij.ui.JBColor
 import com.intellij.ui.JBSplitter
 import com.lhstack.text.component.MultiLanguageTextField
 import com.lhstack.text.component.SpelExpressionTextField
+import com.lhstack.tools.plugins.FunctionCalling
 import com.lhstack.tools.plugins.Helper
 import com.lhstack.tools.plugins.IPlugin
 import io.ktor.utils.io.core.*
@@ -37,6 +41,8 @@ import java.text.SimpleDateFormat
 import java.util.*
 import java.util.Base64
 import javax.swing.*
+import javax.swing.BorderFactory
+import java.awt.Dimension
 import kotlin.io.use
 import kotlin.streams.toList
 import kotlin.text.toByteArray
@@ -44,12 +50,12 @@ import kotlin.text.toByteArray
 object Constants {
     const val DEFAULT_SPLITTER = "\\n"
     const val DEFAULT_EXPRESSION = "fillSingleQuote(#value)"
-    const val DEFAULT_JOINER = ","
+    const val DEFAULT_JOINER = ", "
     const val SPLITTER_TOOLTIP = "分隔符，默认\\n换行分隔，支持转义字符如\\t制表符"
     const val EXPRESSION_TOOLTIP = """SpEL表达式，#value为当前值，#index为行号(从0开始)
 常用函数: md5, sha256, base64, hex, urlEncode, fillSingleQuote, uuid, now, camelCase等
 按Ctrl+Space显示代码提示，点击?查看完整帮助"""
-    const val JOINER_TOOLTIP = "连接符，默认逗号，支持转义字符如\\n换行"
+    const val JOINER_TOOLTIP = "连接符，默认逗号+空格，支持转义字符如\\n换行"
     const val SKIP_FIRST_ROW_TITLE = "是否跳过第一行(通常为表头)"
     const val SKIP_FIRST_ROW_CONFIRM = "跳过"
     const val SKIP_FIRST_ROW_CANCEL = "不跳过"
@@ -160,6 +166,17 @@ object Func {
     fun escapeXml(value: String) = StringEscapeUtils.escapeXml(value)
     
     fun unescapeXml(value: String) = StringEscapeUtils.unescapeXml(value)
+
+    fun unicodeEncode(value: String): String {
+        return value.map { ch -> "\\u%04X".format(ch.code) }.joinToString("")
+    }
+
+    fun unicodeDecode(value: String): String {
+        return Regex("""\\u([0-9a-fA-F]{4})""").replace(value) { match ->
+            val code = match.groupValues[1].toInt(16)
+            code.toChar().toString()
+        }
+    }
     
     fun repeat(value: String, times: Int) = value.repeat(times)
     
@@ -213,6 +230,7 @@ class PluginImpl : IPlugin {
         val CACHE = mutableMapOf<String, JComponent>()
         val DISPOSERS = mutableMapOf<String, Disposable>()
         val PARSER = SpelExpressionParser()
+        val JSON_MAPPER = ObjectMapper()
     }
 
     override fun pluginIcon(): Icon = Helper.findIcon("pluginIcon.svg", PluginImpl::class.java)
@@ -233,6 +251,271 @@ class PluginImpl : IPlugin {
                 this.setContent(createSplitterPanel(project, disposable))
             }
         }
+    }
+
+    override fun functionCallings(project: Project): List<FunctionCalling?>? {
+        return listOf(
+            createTransformFunctionCalling(),
+            createApplyFunctionCalling(),
+            createFunctionListCalling()
+        )
+    }
+
+    private fun createTransformFunctionCalling(): FunctionCalling {
+        return object : FunctionCalling {
+            override fun name(): String = "text_transform"
+
+            override fun description(): String = "按分隔符拆分文本并执行SpEL表达式后再拼接输出。"
+
+            override fun parameters(): String = """
+                {
+                  "type": "object",
+                  "properties": {
+                    "input": { "type": "string", "description": "待处理文本" },
+                    "splitter": { "type": "string", "description": "分隔符，支持转义，默认\\\\n", "default": "\\\\n" },
+                    "joiner": { "type": "string", "description": "连接符，支持转义，默认逗号+空格", "default": ", " },
+                    "expression": { "type": "string", "description": "SpEL表达式，支持#value/#index。示例: md5(#value), fillSingleQuote(#value), #value + '_' + #index", "default": "fillSingleQuote(#value)" },
+                    "skipBlank": { "type": "boolean", "description": "是否忽略空行，默认true", "default": true }
+                  },
+                  "required": ["input"]
+                }
+            """.trimIndent()
+
+            override fun call(var1: String): String {
+                val args = try {
+                    JSON_MAPPER.readValue(var1, object : TypeReference<Map<String, Any?>>() {})
+                } catch (e: Exception) {
+                    return errorJson("参数解析失败: ${e.message}")
+                }
+
+                val input = args["input"] as? String
+                    ?: return errorJson("参数缺失: input")
+                val splitterRaw = (args["splitter"] as? String) ?: Constants.DEFAULT_SPLITTER
+                val joinerRaw = (args["joiner"] as? String) ?: Constants.DEFAULT_JOINER
+                val expressionText = ((args["expression"] as? String) ?: Constants.DEFAULT_EXPRESSION).trim()
+                val skipBlank = parseBoolean(args["skipBlank"], true)
+
+                val splitStr = StringEscapeUtils.unescapeJava(splitterRaw)
+                val joinStr = StringEscapeUtils.unescapeJava(joinerRaw)
+
+                val expression = try {
+                    PARSER.parseExpression(expressionText)
+                } catch (e: Exception) {
+                    return errorJson("表达式语法错误: ${e.message}")
+                }
+
+                val results = mutableListOf<String>()
+                val errors = mutableListOf<String>()
+                val items = input.split(splitStr).let { list ->
+                    if (skipBlank) list.filter { it.isNotBlank() } else list
+                }
+                items.forEachIndexed { index, item ->
+                    try {
+                        val context = StandardEvaluationContext(Func)
+                        context.setVariable("value", item.trim())
+                        context.setVariable("index", index)
+                        val result = expression.getValue(context)?.toString() ?: "null"
+                        results.add(result)
+                    } catch (e: Exception) {
+                        errors.add("行${index + 1}: ${e.message}")
+                        results.add("[错误: ${e.message}]")
+                    }
+                }
+
+                return JSON_MAPPER.writeValueAsString(
+                    mapOf(
+                        "result" to results.joinToString(joinStr),
+                        "errorCount" to errors.size,
+                        "errors" to errors
+                    )
+                )
+            }
+        }
+    }
+
+    private fun createFunctionListCalling(): FunctionCalling {
+        return object : FunctionCalling {
+            override fun name(): String = "text_function_list"
+
+            override fun description(): String = "返回可用的SpEL变量与内置函数清单，并说明用法。"
+
+            override fun parameters(): String = """{ "type": "object", "properties": {} }"""
+
+            override fun call(var1: String): String {
+                return JSON_MAPPER.writeValueAsString(
+                    mapOf(
+                        "variables" to listOf("#value", "#index"),
+                        "usage" to "在SpEL表达式中使用函数，例如: md5(#value), fillSingleQuote(#value), #value + '_' + #index",
+                        "functions" to listOf(
+                            "md5(value)", "sha1(value)", "sha256(value)", "sha512(value)",
+                            "hex(value)", "unhex(value)", "base64(value)", "base64Decode(value)",
+                            "urlEncode(value)", "urlDecode(value)", "escape(value)", "unescape(value)",
+                        "escapeHtml(value)", "unescapeHtml(value)", "escapeXml(value)", "unescapeXml(value)",
+                        "unicodeEncode(value)", "unicodeDecode(value)",
+                        "fillSingleQuote(value)", "fillDoubleQuote(value)", "fillQuote(value, quote)",
+                        "prefix(value, pre)", "suffix(value, suf)", "wrap(value, left, right)",
+                            "uuid()", "uuidShort()", "timestamp()", "now(pattern)", "formatDate(value, pattern)",
+                            "random()", "randomInt(max)", "randomRange(min, max)",
+                            "repeat(value, times)", "reverse(value)", "capitalize(value)",
+                            "camelCase(value)", "snakeCase(value)", "kebabCase(value)",
+                            "padLeft(value, length, char)", "padRight(value, length, char)",
+                            "truncate(value, maxLength)", "ifEmpty(value, defaultValue)", "ifBlank(value, defaultValue)",
+                            "len(value)", "index(value, index)"
+                        )
+                    )
+                )
+            }
+        }
+    }
+
+    private fun createApplyFunctionCalling(): FunctionCalling {
+        return object : FunctionCalling {
+            override fun name(): String = "text_apply_function"
+
+            override fun description(): String = "单独调用内置函数，对单值进行处理。"
+
+            override fun parameters(): String = """
+                {
+                  "type": "object",
+                  "properties": {
+                    "function": { "type": "string", "description": "函数名，如 md5/sha256/camelCase/uuid。示例: md5" },
+                    "value": { "type": "string", "description": "输入值（需要输入值的函数必填）。示例: hello" },
+                    "args": {
+                      "type": "array",
+                      "items": { "type": "string" },
+                      "description": "额外参数（按函数定义顺序）。示例: padLeft -> [\"3\",\"0\"], wrap -> [\"(\",\")\"]"
+                    }
+                  },
+                  "required": ["function"]
+                }
+            """.trimIndent()
+
+            override fun call(var1: String): String {
+                val args = try {
+                    JSON_MAPPER.readValue(var1, object : TypeReference<Map<String, Any?>>() {})
+                } catch (e: Exception) {
+                    return errorJson("参数解析失败: ${e.message}")
+                }
+
+                val name = (args["function"] as? String)?.trim()?.lowercase()
+                    ?: return errorJson("参数缺失: function")
+                val value = (args["value"] as? String)
+                val extra = when (val raw = args["args"]) {
+                    is List<*> -> raw.mapNotNull { it?.toString() }
+                    else -> emptyList()
+                }
+
+                return try {
+                    val result = when (name) {
+                        "md5" -> requireValue(value).let { Func.md5(it) }
+                        "sha1" -> requireValue(value).let { Func.sha1(it) }
+                        "sha256" -> requireValue(value).let { Func.sha256(it) }
+                        "sha512" -> requireValue(value).let { Func.sha512(it) }
+                        "hex" -> requireValue(value).let { Func.hex(it) }
+                        "unhex" -> requireValue(value).let { Func.unhex(it) }
+                        "base64" -> requireValue(value).let { Func.base64(it) }
+                        "base64decode" -> requireValue(value).let { Func.base64Decode(it) }
+                        "urlencode" -> requireValue(value).let { Func.urlEncode(it) }
+                        "urldecode" -> requireValue(value).let { Func.urlDecode(it) }
+                        "escape" -> requireValue(value).let { Func.escape(it) }
+                        "unescape" -> requireValue(value).let { Func.unescape(it) }
+                        "escapehtml" -> requireValue(value).let { Func.escapeHtml(it) }
+                        "unescapehtml" -> requireValue(value).let { Func.unescapeHtml(it) }
+                        "escapexml" -> requireValue(value).let { Func.escapeXml(it) }
+                        "unescapexml" -> requireValue(value).let { Func.unescapeXml(it) }
+                        "unicodeencode" -> requireValue(value).let { Func.unicodeEncode(it) }
+                        "unicodedecode" -> requireValue(value).let { Func.unicodeDecode(it) }
+                        "fillsinglequote" -> requireValue(value).let { Func.fillSingleQuote(it) }
+                        "filldoublequote" -> requireValue(value).let { Func.fillDoubleQuote(it) }
+                        "fillquote" -> requireValue(value).let { Func.fillQuote(it, requireArg(extra, 0, "quote")) }
+                        "prefix" -> requireValue(value).let { Func.prefix(it, requireArg(extra, 0, "pre")) }
+                        "suffix" -> requireValue(value).let { Func.suffix(it, requireArg(extra, 0, "suf")) }
+                        "wrap" -> requireValue(value).let { Func.wrap(it, requireArg(extra, 0, "left"), requireArg(extra, 1, "right")) }
+                        "uuid" -> Func.uuid()
+                        "uuidshort" -> Func.uuidShort()
+                        "timestamp" -> Func.timestamp().toString()
+                        "now" -> Func.now(extra.firstOrNull() ?: "yyyy-MM-dd HH:mm:ss")
+                        "formatdate" -> {
+                            val pattern = requireArg(extra, 0, "pattern")
+                            val input = value ?: return errorJson("参数缺失: value")
+                            Func.formatDate(input, pattern)
+                        }
+                        "random" -> Func.random().toString()
+                        "randomint" -> {
+                            val max = parseInt(requireArg(extra, 0, "max")) ?: return errorJson("参数错误: max")
+                            Func.randomInt(max).toString()
+                        }
+                        "randomrange" -> {
+                            val min = parseInt(requireArg(extra, 0, "min")) ?: return errorJson("参数错误: min")
+                            val max = parseInt(requireArg(extra, 1, "max")) ?: return errorJson("参数错误: max")
+                            Func.randomRange(min, max).toString()
+                        }
+                        "repeat" -> {
+                            val times = parseInt(requireArg(extra, 0, "times")) ?: return errorJson("参数错误: times")
+                            Func.repeat(requireValue(value), times)
+                        }
+                        "reverse" -> requireValue(value).let { Func.reverse(it) }
+                        "capitalize" -> requireValue(value).let { Func.capitalize(it) }
+                        "camelcase" -> requireValue(value).let { Func.camelCase(it) }
+                        "snakecase" -> requireValue(value).let { Func.snakeCase(it) }
+                        "kebabcase" -> requireValue(value).let { Func.kebabCase(it) }
+                        "padleft" -> {
+                            val length = parseInt(requireArg(extra, 0, "length")) ?: return errorJson("参数错误: length")
+                            val ch = extra.getOrNull(1)?.firstOrNull() ?: ' '
+                            Func.padLeft(requireValue(value), length, ch)
+                        }
+                        "padright" -> {
+                            val length = parseInt(requireArg(extra, 0, "length")) ?: return errorJson("参数错误: length")
+                            val ch = extra.getOrNull(1)?.firstOrNull() ?: ' '
+                            Func.padRight(requireValue(value), length, ch)
+                        }
+                        "truncate" -> {
+                            val maxLen = parseInt(requireArg(extra, 0, "maxLength")) ?: return errorJson("参数错误: maxLength")
+                            val suffix = extra.getOrNull(1) ?: "..."
+                            Func.truncate(requireValue(value), maxLen, suffix)
+                        }
+                        "ifempty" -> requireValue(value).let { Func.ifEmpty(it, requireArg(extra, 0, "defaultValue")) }
+                        "ifblank" -> requireValue(value).let { Func.ifBlank(it, requireArg(extra, 0, "defaultValue")) }
+                        "len" -> requireValue(value).let { Func.len(it).toString() }
+                        "index" -> {
+                            val idx = parseInt(requireArg(extra, 0, "index")) ?: return errorJson("参数错误: index")
+                            requireValue(value).let { Func.index(it, idx) }
+                        }
+                        else -> return errorJson("不支持的函数: $name")
+                    }
+                    JSON_MAPPER.writeValueAsString(mapOf("result" to result))
+                } catch (e: IllegalArgumentException) {
+                    errorJson(e.message ?: "参数错误")
+                } catch (e: Exception) {
+                    errorJson("调用失败: ${e.message}")
+                }
+            }
+        }
+    }
+
+    private fun requireValue(value: String?): String {
+        return value ?: throw IllegalArgumentException("参数缺失: value")
+    }
+
+    private fun requireArg(args: List<String>, index: Int, name: String): String {
+        return args.getOrNull(index) ?: throw IllegalArgumentException("参数缺失: $name")
+    }
+
+    private fun parseInt(value: String?): Int? {
+        return value?.toIntOrNull()
+    }
+
+    private fun parseBoolean(value: Any?, defaultValue: Boolean): Boolean {
+        return when (value) {
+            is Boolean -> value
+            is String -> value.equals("true", ignoreCase = true)
+            is Number -> value.toInt() != 0
+            else -> defaultValue
+        }
+    }
+
+    private fun errorJson(message: String): String {
+        return JSON_MAPPER.writeValueAsString(mapOf("error" to message))
     }
 
     private fun createSplitterPanel(project: Project, disposable: Disposable): JBSplitter {
@@ -272,32 +555,43 @@ class PluginImpl : IPlugin {
         return null
     }
 
-    private fun createInputPanel(project: Project, input: MultiLanguageTextField): JPanel {
+    private fun createCardPanel(): JPanel {
         return JPanel(BorderLayout()).apply {
-            border = com.intellij.util.ui.JBUI.Borders.empty(4)
-            
-            // 顶部工具栏
-            add(JPanel(BorderLayout()).apply {
-                border = com.intellij.util.ui.JBUI.Borders.emptyBottom(4)
-                
-                add(JLabel("输入").apply {
-                    font = font.deriveFont(java.awt.Font.BOLD)
-                    foreground = com.intellij.util.ui.JBUI.CurrentTheme.Label.foreground()
-                }, BorderLayout.WEST)
-                
-                add(JPanel().apply {
-                    layout = java.awt.FlowLayout(java.awt.FlowLayout.RIGHT, 4, 0)
-                    isOpaque = false
-                    
-                    add(createToolButton("导入", AllIcons.Actions.Download, "从文件导入(txt/csv/xlsx)") {
-                        handleFileImport(project, input)
-                    })
-                    add(createToolButton("清空", AllIcons.Actions.GC, "清空输入内容") {
-                        input.text = ""
-                    })
-                }, BorderLayout.EAST)
-            }, BorderLayout.NORTH)
-            
+            isOpaque = true
+            background = JBColor(0xFBFCFE, 0x2B2D30)
+            border = BorderFactory.createCompoundBorder(
+                com.intellij.util.ui.JBUI.Borders.customLine(JBColor(0xE1E5EA, 0x3F4347), 1),
+                com.intellij.util.ui.JBUI.Borders.empty(8)
+            )
+        }
+    }
+
+    private fun createSectionHeader(title: String, actions: JComponent? = null): JPanel {
+        val titleLabel = JLabel(title).apply {
+            font = font.deriveFont(java.awt.Font.BOLD, font.size2D + 1f)
+            foreground = com.intellij.util.ui.JBUI.CurrentTheme.Label.foreground()
+        }
+        return JPanel(BorderLayout()).apply {
+            isOpaque = false
+            border = com.intellij.util.ui.JBUI.Borders.emptyBottom(6)
+            add(titleLabel, BorderLayout.WEST)
+            actions?.let { add(it, BorderLayout.EAST) }
+        }
+    }
+
+    private fun createInputPanel(project: Project, input: MultiLanguageTextField): JPanel {
+        return createCardPanel().apply {
+            val actions = JPanel().apply {
+                layout = java.awt.FlowLayout(java.awt.FlowLayout.RIGHT, 6, 0)
+                isOpaque = false
+                add(createToolButton("导入", AllIcons.Actions.Download, "从文件导入(txt/csv/xlsx)") {
+                    handleFileImport(project, input)
+                })
+                add(createToolButton("清空", AllIcons.Actions.GC, "清空输入内容") {
+                    input.text = ""
+                })
+            }
+            add(createSectionHeader("输入", actions), BorderLayout.NORTH)
             add(input, BorderLayout.CENTER)
         }
     }
@@ -306,9 +600,120 @@ class PluginImpl : IPlugin {
         return JButton(text, icon).apply {
             toolTipText = tooltip
             isFocusable = false
-            putClientProperty("JButton.buttonType", "toolBarButton")
+            iconTextGap = 4
+            installButtonInteraction(this, ButtonKind.SECONDARY)
             addActionListener { action() }
         }
+    }
+
+    private enum class ButtonKind {
+        PRIMARY,
+        SECONDARY,
+        TOOL
+    }
+
+    private data class ButtonPalette(
+        val background: java.awt.Color,
+        val hoverBackground: java.awt.Color,
+        val pressedBackground: java.awt.Color,
+        val border: java.awt.Color,
+        val hoverBorder: java.awt.Color,
+        val pressedBorder: java.awt.Color,
+        val foreground: java.awt.Color,
+        val disabledBackground: java.awt.Color,
+        val disabledForeground: java.awt.Color
+    )
+
+    private fun buttonPalette(kind: ButtonKind): ButtonPalette {
+        return when (kind) {
+            ButtonKind.PRIMARY -> ButtonPalette(
+                background = JBColor(0x2F6FED, 0x3B6DA8),
+                hoverBackground = JBColor(0x3A7CFF, 0x4A7EBC),
+                pressedBackground = JBColor(0x255AC8, 0x2F5A8C),
+                border = JBColor(0x245BD6, 0x2B4F7A),
+                hoverBorder = JBColor(0x2B66E0, 0x35619A),
+                pressedBorder = JBColor(0x1F4FAE, 0x274A70),
+                foreground = JBColor(0xFFFFFF, 0xF5F7FA),
+                disabledBackground = JBColor(0xC7D3E6, 0x3A3E41),
+                disabledForeground = JBColor(0xFFFFFF, 0xA7ABB0)
+            )
+            ButtonKind.SECONDARY -> ButtonPalette(
+                background = JBColor(0xF5F7FA, 0x2B2D30),
+                hoverBackground = JBColor(0xEEF2F6, 0x35393D),
+                pressedBackground = JBColor(0xE3E7ED, 0x2F3337),
+                border = JBColor(0xD7DCE2, 0x3F4347),
+                hoverBorder = JBColor(0xC9CFD6, 0x4A4F54),
+                pressedBorder = JBColor(0xBFC6CE, 0x3B4045),
+                foreground = JBColor(0x2B2D30, 0xD7DAE0),
+                disabledBackground = JBColor(0xF0F2F5, 0x2C2F33),
+                disabledForeground = JBColor(0x9AA0A6, 0x7F8489)
+            )
+            ButtonKind.TOOL -> ButtonPalette(
+                background = JBColor(0xF7F8FA, 0x2C2F33),
+                hoverBackground = JBColor(0xEEF2F6, 0x3A3E41),
+                pressedBackground = JBColor(0xE2E6EB, 0x35393D),
+                border = JBColor(0xDDE1E6, 0x3F4347),
+                hoverBorder = JBColor(0xCDD3DA, 0x4A4F54),
+                pressedBorder = JBColor(0xC3CAD2, 0x3B4045),
+                foreground = JBColor(0x2B2D30, 0xD7DAE0),
+                disabledBackground = JBColor(0xF0F2F5, 0x2C2F33),
+                disabledForeground = JBColor(0x9AA0A6, 0x7F8489)
+            )
+        }
+    }
+
+    private fun createButtonBorder(color: java.awt.Color, kind: ButtonKind): javax.swing.border.Border {
+        val padding = when (kind) {
+            ButtonKind.PRIMARY -> intArrayOf(3, 8, 3, 8)
+            ButtonKind.SECONDARY -> intArrayOf(2, 6, 2, 6)
+            ButtonKind.TOOL -> intArrayOf(1, 4, 1, 4)
+        }
+        return BorderFactory.createCompoundBorder(
+            com.intellij.util.ui.JBUI.Borders.customLine(color, 1),
+            com.intellij.util.ui.JBUI.Borders.empty(padding[0], padding[1], padding[2], padding[3])
+        )
+    }
+
+    private fun setFixedHeight(component: JComponent, height: Int, allowWidthGrow: Boolean) {
+        val size = component.preferredSize
+        val newSize = Dimension(size.width, height)
+        component.preferredSize = newSize
+        component.minimumSize = newSize
+        component.maximumSize = if (allowWidthGrow) Dimension(Int.MAX_VALUE, height) else newSize
+    }
+
+    private fun installButtonInteraction(button: JButton, kind: ButtonKind) {
+        val palette = buttonPalette(kind)
+        val normalBorder = createButtonBorder(palette.border, kind)
+        val hoverBorder = createButtonBorder(palette.hoverBorder, kind)
+        val pressedBorder = createButtonBorder(palette.pressedBorder, kind)
+
+        fun applyState(background: java.awt.Color, foreground: java.awt.Color, border: javax.swing.border.Border) {
+            button.background = background
+            button.foreground = foreground
+            button.border = border
+        }
+
+        button.isContentAreaFilled = true
+        button.isOpaque = true
+        button.isBorderPainted = true
+        button.isRolloverEnabled = true
+        button.cursor = java.awt.Cursor.getPredefinedCursor(java.awt.Cursor.HAND_CURSOR)
+        if (kind == ButtonKind.PRIMARY) {
+            button.font = button.font.deriveFont(java.awt.Font.BOLD)
+        }
+
+        val model = button.model
+        val update = {
+            when {
+                !button.isEnabled -> applyState(palette.disabledBackground, palette.disabledForeground, normalBorder)
+                model.isPressed -> applyState(palette.pressedBackground, palette.foreground, pressedBorder)
+                model.isRollover -> applyState(palette.hoverBackground, palette.foreground, hoverBorder)
+                else -> applyState(palette.background, palette.foreground, normalBorder)
+            }
+        }
+        update()
+        model.addChangeListener { update() }
     }
 
     private fun createOutputPanel(project: Project, input: MultiLanguageTextField, output: MultiLanguageTextField): JPanel {
@@ -326,9 +731,14 @@ class PluginImpl : IPlugin {
             emptyText.text = "连接符"
         }
 
-        return JPanel(BorderLayout()).apply {
-            border = com.intellij.util.ui.JBUI.Borders.empty(4)
-            add(createControlPanel(splitterTextField, mapTextField, joinTextField, input, output), BorderLayout.NORTH)
+        return createCardPanel().apply {
+            val topPanel = JPanel().apply {
+                layout = BoxLayout(this, BoxLayout.Y_AXIS)
+                isOpaque = false
+                add(createSectionHeader("输出"))
+                add(createControlPanel(splitterTextField, mapTextField, joinTextField, input, output))
+            }
+            add(topPanel, BorderLayout.NORTH)
             add(output, BorderLayout.CENTER)
             add(createOutputToolbar(output), BorderLayout.SOUTH)
         }
@@ -336,6 +746,14 @@ class PluginImpl : IPlugin {
 
     private fun createOutputToolbar(output: MultiLanguageTextField): JPanel {
         val lineCountLabel = JLabel("0")
+        lineCountLabel.font = lineCountLabel.font.deriveFont(lineCountLabel.font.size2D - 1f)
+        lineCountLabel.isOpaque = true
+        lineCountLabel.background = JBColor(0xEEF2F6, 0x35393D)
+        lineCountLabel.foreground = JBColor(0x2B2D30, 0xD7DAE0)
+        lineCountLabel.border = BorderFactory.createCompoundBorder(
+            com.intellij.util.ui.JBUI.Borders.customLine(JBColor(0xD7DCE2, 0x3F4347), 1),
+            com.intellij.util.ui.JBUI.Borders.empty(0, 6)
+        )
         
         // 监听输出变化更新行数
         output.document.addDocumentListener(object : com.intellij.openapi.editor.event.DocumentListener {
@@ -347,7 +765,10 @@ class PluginImpl : IPlugin {
         })
         
         return JPanel(BorderLayout()).apply {
-            border = com.intellij.util.ui.JBUI.Borders.emptyTop(4)
+            border = BorderFactory.createCompoundBorder(
+                com.intellij.util.ui.JBUI.Borders.customLine(JBColor(0xE1E5EA, 0x3F4347), 1, 0, 0, 0),
+                com.intellij.util.ui.JBUI.Borders.emptyTop(6)
+            )
             
             add(JPanel().apply {
                 layout = java.awt.FlowLayout(java.awt.FlowLayout.LEFT, 4, 0)
@@ -375,12 +796,11 @@ class PluginImpl : IPlugin {
             add(JPanel().apply {
                 layout = java.awt.FlowLayout(java.awt.FlowLayout.RIGHT, 4, 0)
                 isOpaque = false
-                add(JLabel("行数:").apply { 
-                    foreground = com.intellij.util.ui.JBUI.CurrentTheme.Label.disabledForeground() 
+                add(JLabel("行数:").apply {
+                    font = font.deriveFont(font.size2D - 1f)
+                    foreground = com.intellij.util.ui.JBUI.CurrentTheme.Label.disabledForeground()
                 })
-                add(lineCountLabel.apply {
-                    foreground = com.intellij.util.ui.JBUI.CurrentTheme.Label.foreground()
-                })
+                add(lineCountLabel)
             }, BorderLayout.EAST)
         }
     }
@@ -394,12 +814,26 @@ class PluginImpl : IPlugin {
     ): JPanel {
         return JPanel().apply {
             layout = java.awt.GridBagLayout()
-            border = com.intellij.util.ui.JBUI.Borders.emptyBottom(6)
+            isOpaque = true
+            background = JBColor(0xF7F9FB, 0x2C2F33)
+            border = BorderFactory.createCompoundBorder(
+                com.intellij.util.ui.JBUI.Borders.customLine(JBColor(0xE1E5EA, 0x3F4347), 1),
+                com.intellij.util.ui.JBUI.Borders.empty(6, 8)
+            )
             val gbc = java.awt.GridBagConstraints().apply {
-                insets = com.intellij.util.ui.JBUI.insets(2)
+                insets = com.intellij.util.ui.JBUI.insets(2, 4)
                 anchor = java.awt.GridBagConstraints.WEST
                 fill = java.awt.GridBagConstraints.HORIZONTAL
             }
+
+            val helpButton = createHelpButton()
+            val processButton = createProcessButton(splitterTextField, mapTextField, joinTextField, input, output)
+            val baseHeight = listOf(splitterTextField, mapTextField, joinTextField).maxOf { it.preferredSize.height }
+            setFixedHeight(splitterTextField, baseHeight, true)
+            setFixedHeight(mapTextField, baseHeight, true)
+            setFixedHeight(joinTextField, baseHeight, true)
+            setFixedHeight(helpButton, baseHeight, false)
+            setFixedHeight(processButton, baseHeight, false)
             
             // 分隔符
             gbc.gridx = 0; gbc.gridy = 0; gbc.weightx = 0.0
@@ -421,16 +855,17 @@ class PluginImpl : IPlugin {
             
             // 帮助按钮
             gbc.gridx = 6; gbc.weightx = 0.0; gbc.fill = java.awt.GridBagConstraints.NONE
-            add(createHelpButton(), gbc)
+            add(helpButton, gbc)
             
             // 处理按钮
             gbc.gridx = 7
-            add(createProcessButton(splitterTextField, mapTextField, joinTextField, input, output), gbc)
+            add(processButton, gbc)
         }
     }
     
     private fun createFieldLabel(text: String): JLabel {
         return JLabel("$text:").apply {
+            font = font.deriveFont(font.size2D - 1f)
             foreground = com.intellij.util.ui.JBUI.CurrentTheme.Label.foreground()
             border = com.intellij.util.ui.JBUI.Borders.emptyRight(4)
         }
@@ -440,7 +875,7 @@ class PluginImpl : IPlugin {
         return JButton(AllIcons.Actions.Help).apply {
             toolTipText = "表达式帮助"
             isFocusable = false
-            putClientProperty("JButton.buttonType", "toolBarButton")
+            installButtonInteraction(this, ButtonKind.TOOL)
             addActionListener { showExpressionHelp() }
         }
     }
@@ -541,8 +976,9 @@ class PluginImpl : IPlugin {
         output: MultiLanguageTextField
     ): JButton {
         return JButton("处理", AllIcons.Actions.Execute).apply {
-            putClientProperty("JButton.buttonType", "gradient")
             isFocusable = false
+            iconTextGap = 6
+            installButtonInteraction(this, ButtonKind.PRIMARY)
             addActionListener {
                 val text = input.text
                 if (text.isNotBlank()) {
@@ -694,5 +1130,5 @@ class PluginImpl : IPlugin {
 
     override fun pluginDesc(): String = "文本处理"
 
-    override fun pluginVersion(): String = "0.0.5"
+    override fun pluginVersion(): String = "0.0.6"
 }
